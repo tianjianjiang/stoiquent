@@ -1,5 +1,7 @@
 # Stoiquent
 
+> **Paused, to be repurposed.** Work continues in [vartari](https://github.com/tianjianjiang/vartari): *ontological* agent memory and durable execution with DBOS on SQLite.
+
 A personal desktop app for autonomous task execution using local reasoning LLMs via Ollama or any OpenAI-compatible endpoint. Skills-first: zero built-in tools, all capabilities from [agentskills.io](https://agentskills.io/specification)-compliant SKILL.md files.
 
 ## Requirements
