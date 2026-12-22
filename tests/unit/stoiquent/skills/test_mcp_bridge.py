@@ -118,11 +118,13 @@ async def test_bridge_call_tool_evicts_dead_server(monkeypatch) -> None:
 
     monkeypatch.setattr(bridge._servers[sid].session, "call_tool", _broken_call_tool)
 
-    result = await bridge.call_tool(sid, "echo", {"message": "hi"})
-    assert "no longer available" in result
-    assert sid not in bridge.server_ids, "dead server must be evicted from registry"
-
-    await bridge.stop_all()
+    exit_stack = bridge._servers[sid].exit_stack
+    try:
+        result = await bridge.call_tool(sid, "echo", {"message": "hi"})
+        assert "no longer available" in result
+        assert sid not in bridge.server_ids, "dead server must be evicted from registry"
+    finally:
+        await exit_stack.aclose()
 
 
 @pytest.mark.asyncio
@@ -313,6 +315,7 @@ async def test_stop_server_logs_aclose_exception_at_error(monkeypatch, caplog) -
     async def _raising_aclose() -> None:
         raise RuntimeError("simulated aclose failure")
 
+    real_aclose = bridge._servers[sid].exit_stack.aclose
     monkeypatch.setattr(bridge._servers[sid].exit_stack, "aclose", _raising_aclose)
 
     import stoiquent.skills.mcp_bridge as bridge_mod
@@ -338,6 +341,7 @@ async def test_stop_server_logs_aclose_exception_at_error(monkeypatch, caplog) -
     # exact failure mode R2's exception split was designed to survive.
     assert reap_calls, "reap loop did not run after aclose raised"
     assert bridge.server_ids == []
+    await real_aclose()
 
 
 @pytest.mark.asyncio
@@ -350,6 +354,7 @@ async def test_stop_server_logs_aclose_cancelled_at_debug(monkeypatch, caplog) -
     async def _cancelled_aclose() -> None:
         raise asyncio.CancelledError()
 
+    real_aclose = bridge._servers[sid].exit_stack.aclose
     monkeypatch.setattr(bridge._servers[sid].exit_stack, "aclose", _cancelled_aclose)
     with caplog.at_level("DEBUG", logger="stoiquent.skills.mcp_bridge"):
         await bridge.stop_server(sid)
@@ -360,6 +365,7 @@ async def test_stop_server_logs_aclose_cancelled_at_debug(monkeypatch, caplog) -
     # No ERROR log: CancelledError is the expected, benign teardown signal.
     assert not any(r.levelname == "ERROR" for r in caplog.records)
     assert bridge.server_ids == []
+    await real_aclose()
 
 
 @pytest.mark.asyncio
