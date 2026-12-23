@@ -6,11 +6,13 @@ import os
 import signal
 import subprocess
 import uuid
-from contextlib import AsyncExitStack
-from typing import Any
+from typing import Any, cast
 
+import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED
 
 from stoiquent.skills.models import MCPServerDef
 
@@ -104,10 +106,22 @@ async def _reap_pgroup(pid: int, timeout: float = _REAP_TIMEOUT_SECONDS) -> bool
 
 
 class MCPBridge:
-    """Manages connections to MCP servers declared in skill metadata."""
+    """Manages connections to MCP servers declared in skill metadata.
+
+    Each server is owned by one task that opens its transport and session,
+    serves until its `serving` scope is cancelled, then closes them and reaps
+    the subprocesses it tracked at startup. Cancelling `serving` is the only
+    close request, at startup or later: it ends the startup or the wait, never
+    the teardown, so the SDK can always terminate the subprocess. The owner
+    also ends, and cleans up, when startup fails or the transport raises. A
+    server that exits silently is noticed when a later call reports the
+    connection closed, which evicts it. Any task may call or stop a server.
+    Only the owner enters and exits the transport and the session, as the MCP
+    SDK requires (https://py.sdk.modelcontextprotocol.io/troubleshooting/)."""
 
     def __init__(self) -> None:
         self._servers: dict[str, _ServerConnection] = {}
+        self._owners: dict[asyncio.Task[None], anyio.CancelScope] = {}
 
     async def start_server(self, server_def: MCPServerDef) -> str:
         server_id = uuid.uuid4().hex[:8]
@@ -116,45 +130,83 @@ class MCPBridge:
             args=server_def.args,
             env=server_def.env if server_def.env else None,
         )
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        serving = anyio.CancelScope()
+        owner = asyncio.create_task(
+            self._own_connection(server_id, server_def, params, ready, serving),
+            name=f"mcp-server-{server_id}",
+        )
+        self._owners[owner] = serving
 
-        children_before = _direct_children()
-        exit_stack = AsyncExitStack()
+        def _owner_done(task: asyncio.Task[None]) -> None:
+            self._owners.pop(task, None)
+            if not ready.done():
+                ready.set_exception(
+                    RuntimeError(f"MCP server '{server_id}' ended before it was ready")
+                )
+
+        owner.add_done_callback(_owner_done)
         try:
-            transport = await exit_stack.enter_async_context(
-                stdio_client(params)
-            )
-            read_stream, write_stream = transport
-            session = await exit_stack.enter_async_context(
-                ClientSession(read_stream, write_stream)
-            )
-            await session.initialize()
-
-            response = await session.list_tools()
-            tools = [
-                _mcp_tool_to_openai(tool, server_id)
-                for tool in response.tools
-            ]
-
-            new_pids = frozenset(_direct_children() - children_before)
-            conn = _ServerConnection(
-                server_id=server_id,
-                server_def=server_def,
-                session=session,
-                exit_stack=exit_stack,
-                tools=tools,
-                pids=new_pids,
-            )
-            self._servers[server_id] = conn
-            logger.info(
-                "Started MCP server '%s' (id=%s) with %d tools",
-                server_def.command,
-                server_id,
-                len(tools),
-            )
-            return server_id
-        except Exception:
-            await exit_stack.aclose()
+            await asyncio.shield(ready)
+        except BaseException:
+            ready.cancel()
+            serving.cancel()
             raise
+        return server_id
+
+    async def _own_connection(
+        self,
+        server_id: str,
+        server_def: MCPServerDef,
+        params: StdioServerParameters,
+        ready: asyncio.Future[None],
+        serving: anyio.CancelScope,
+    ) -> None:
+        pids: frozenset[int] = frozenset()
+        try:
+            children_before = _direct_children()
+            async with (
+                stdio_client(params) as (read_stream, write_stream),
+                ClientSession(read_stream, write_stream) as session,
+            ):
+                with serving:
+                    await session.initialize()
+                    response = await session.list_tools()
+                    tools = [
+                        _mcp_tool_to_openai(tool, server_id) for tool in response.tools
+                    ]
+                    pids = frozenset(_direct_children() - children_before)
+                    self._servers[server_id] = _ServerConnection(
+                        server_id=server_id,
+                        session=session,
+                        serving=serving,
+                        owner=cast("asyncio.Task[None]", asyncio.current_task()),
+                        tools=tools,
+                        pids=pids,
+                    )
+                    logger.info(
+                        "Started MCP server '%s' (id=%s) with %d tools",
+                        server_def.command,
+                        server_id,
+                        len(tools),
+                    )
+                    ready.set_result(None)
+                    await anyio.sleep_forever()
+        except asyncio.CancelledError:
+            logger.debug("MCP server '%s' owner task ended by cancellation", server_id)
+            raise
+        except Exception as e:
+            if ready.cancelled():
+                logger.debug("MCP server '%s' startup abandoned: %r", server_id, e)
+            elif not ready.done():
+                ready.set_exception(_single_leaf(e))
+            elif serving.cancel_called:
+                logger.exception("MCP server '%s' cleanup failed", server_id)
+            else:
+                logger.exception("MCP server '%s' connection lost", server_id)
+        finally:
+            self._servers.pop(server_id, None)
+            await _reap_server_pids(server_id, server_def, pids)
 
     def get_tools(self, server_id: str | None = None) -> list[dict[str, Any]]:
         if server_id is not None:
@@ -188,14 +240,15 @@ class MCPBridge:
                 else:
                     parts.append(str(content))
             return "\n".join(parts) if parts else ""
-        except (ConnectionError, BrokenPipeError, EOFError) as e:
-            logger.error(
-                "MCP server '%s' appears dead (tool '%s'): %s",
-                server_id, tool_name, e,
-            )
-            self._servers.pop(server_id, None)
-            return f"Error: MCP server for '{tool_name}' is no longer available: {e}"
         except Exception as e:
+            if _connection_is_dead(e):
+                logger.error(
+                    "MCP server '%s' appears dead (tool '%s'): %r",
+                    server_id, tool_name, e,
+                )
+                self._servers.pop(server_id, None)
+                conn.serving.cancel()
+                return f"Error: MCP server for '{tool_name}' is no longer available: {e}"
             logger.exception("MCP tool call '%s' failed on server '%s'", tool_name, server_id)
             return f"Error: MCP tool '{tool_name}' failed: {e}"
 
@@ -203,63 +256,78 @@ class MCPBridge:
         conn = self._servers.pop(server_id, None)
         if conn is None:
             return
-        try:
-            await conn.exit_stack.aclose()
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except asyncio.CancelledError:
-            # Expected when stopping multiple MCP servers in the same loop task
-            logger.debug("MCP server '%s' cleanup cancelled", server_id)
-        except Exception:
-            # Real teardown failure: don't bury at DEBUG; the reap below
-            # depends on aclose having released the subprocess FDs.
-            logger.exception("MCP server '%s' cleanup failed", server_id)
-        finally:
-            if not conn.pids:
-                logger.debug(
-                    "MCPBridge server '%s' (command=%r) had no tracked PIDs; "
-                    "orphan reap skipped (wrapper command or pgrep unavailable).",
-                    server_id, conn.server_def.command,
-                )
-            else:
-                for pid in conn.pids:
-                    try:
-                        if not await _reap_pgroup(pid):
-                            logger.warning(
-                                "MCPBridge server '%s' (command=%r) required SIGKILL fallback for pid=%d",
-                                server_id, conn.server_def.command, pid,
-                            )
-                    except Exception:
-                        logger.exception(
-                            "MCPBridge reap raised for server '%s' pid=%d",
-                            server_id, pid,
-                        )
+        conn.serving.cancel()
+        await asyncio.wait({conn.owner})
 
     async def stop_all(self) -> None:
-        for server_id in list(self._servers):
-            await self.stop_server(server_id)
+        self._servers.clear()
+        for serving in self._owners.values():
+            serving.cancel()
+        await asyncio.shield(asyncio.gather(*self._owners, return_exceptions=True))
 
     @property
     def server_ids(self) -> list[str]:
         return list(self._servers)
 
 
+async def _reap_server_pids(
+    server_id: str, server_def: MCPServerDef, pids: frozenset[int]
+) -> None:
+    if not pids:
+        logger.debug(
+            "MCPBridge server '%s' (command=%r) had no tracked PIDs; "
+            "orphan reap skipped (startup incomplete, wrapper command or pgrep unavailable).",
+            server_id, server_def.command,
+        )
+        return
+    for pid in pids:
+        try:
+            if not await _reap_pgroup(pid):
+                logger.warning(
+                    "MCPBridge server '%s' (command=%r) required SIGKILL fallback for pid=%d",
+                    server_id, server_def.command, pid,
+                )
+        except Exception:
+            logger.exception(
+                "MCPBridge reap raised for server '%s' pid=%d",
+                server_id, pid,
+            )
+
+
+def _single_leaf(error: Exception) -> Exception:
+    while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+        error = error.exceptions[0]
+    return error
+
+
+def _connection_is_dead(error: Exception) -> bool:
+    if isinstance(error, McpError):
+        return (
+            error.error.code == CONNECTION_CLOSED
+            and error.error.message == "Connection closed"
+        )
+    return isinstance(
+        error,
+        (ConnectionError, EOFError, anyio.ClosedResourceError, anyio.BrokenResourceError),
+    )
+
+
 class _ServerConnection:
-    __slots__ = ("server_id", "server_def", "session", "exit_stack", "tools", "pids")
+    __slots__ = ("server_id", "session", "serving", "owner", "tools", "pids")
 
     def __init__(
         self,
         server_id: str,
-        server_def: MCPServerDef,
         session: ClientSession,
-        exit_stack: AsyncExitStack,
+        serving: anyio.CancelScope,
+        owner: asyncio.Task[None],
         tools: list[dict[str, Any]],
         pids: frozenset[int] = frozenset(),
     ) -> None:
         self.server_id = server_id
-        self.server_def = server_def
         self.session = session
-        self.exit_stack = exit_stack
+        self.serving = serving
+        self.owner = owner
         self.tools = tools
         self.pids = pids
 

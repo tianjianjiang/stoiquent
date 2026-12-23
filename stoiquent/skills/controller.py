@@ -159,6 +159,7 @@ class SkillController:
                     name,
                 )
                 rollback_failures: list[str] = []
+                interruption: BaseException | None = None
                 for sid in started:
                     try:
                         await self._mcp.stop_server(sid)
@@ -171,10 +172,13 @@ class SkillController:
                             name,
                         )
                         # Shutdown signals raised by stop_server itself must
-                        # continue to propagate — don't let best-effort
-                        # rollback convert them into warnings.
+                        # continue to propagate, once every server was told
+                        # to stop — don't let best-effort rollback convert
+                        # them into warnings.
                         if not isinstance(rollback_exc, Exception):
-                            raise
+                            interruption = rollback_exc
+                if interruption is not None:
+                    raise interruption
                 warnings = (
                     (
                         f"MCP rollback leaked {len(rollback_failures)} server(s) "
@@ -206,6 +210,7 @@ class SkillController:
 
             server_ids = self._skill_servers.pop(name, [])
             failed_ids: list[str] = []
+            interruption: BaseException | None = None
             for sid in server_ids:
                 try:
                     await self._mcp.stop_server(sid)
@@ -215,15 +220,18 @@ class SkillController:
                         "Failed to stop MCP server %s for skill %s", sid, name
                     )
                     # Shutdown signals raised by stop_server itself must
-                    # continue to propagate — cleanup errors should never
-                    # swallow a KeyboardInterrupt.
+                    # continue to propagate, once every server was told to
+                    # stop — cleanup errors should never swallow a
+                    # KeyboardInterrupt.
                     if not isinstance(cleanup_exc, Exception):
-                        raise
+                        interruption = cleanup_exc
 
             self._catalog.deactivate(name)
             self._persist()
 
         self._notify()
+        if interruption is not None:
+            raise interruption
         if failed_ids:
             return ActivationResult(
                 True,
@@ -280,6 +288,7 @@ class SkillController:
 
             deactivation_failures_set: set[str] = set()
             failed_by_skill: dict[str, list[str]] = {}
+            interruption: BaseException | None = None
             for name in vanished_active:
                 server_ids = self._skill_servers.pop(name, [])
                 for sid in server_ids:
@@ -294,10 +303,11 @@ class SkillController:
                             name,
                         )
                         # Shutdown signals (KeyboardInterrupt, SystemExit,
-                        # CancelledError) must propagate — reconciliation
-                        # errors should never swallow a signal.
+                        # CancelledError) must propagate, once every server
+                        # was told to stop — reconciliation errors should
+                        # never swallow a signal.
                         if not isinstance(cleanup_exc, Exception):
-                            raise
+                            interruption = cleanup_exc
 
             reconciled: dict[str, Skill] = {}
             for name, skill in new_skills.items():
@@ -314,6 +324,8 @@ class SkillController:
             self._persist()
 
         self._notify()
+        if interruption is not None:
+            raise interruption
         warnings = tuple(
             f"MCP cleanup failed for '{skill_name}': "
             f"{','.join(sids)} — subprocess(es) may still be running"

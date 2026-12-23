@@ -438,6 +438,88 @@ async def test_deactivate_cancellation_propagates() -> None:
         await controller.deactivate("gh")
 
 
+async def test_deactivate_cancellation_still_stops_remaining_servers() -> None:
+    skill = _make_skill(
+        "gh", mcp_servers=[MCPServerDef(command="a"), MCPServerDef(command="b")]
+    )
+    controller, bridge, catalog = _controller({"gh": skill})
+    await controller.activate("gh")
+    bridge.stop_raises["srv-1"] = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await controller.deactivate("gh")
+    assert bridge.stopped == ["srv-1", "srv-2"]
+    assert catalog.skills["gh"].active is False
+
+
+async def test_reload_cancellation_still_stops_remaining_servers() -> None:
+    skill = _make_skill(
+        "gh", mcp_servers=[MCPServerDef(command="a"), MCPServerDef(command="b")]
+    )
+    controller, bridge, catalog = _controller({"gh": skill})
+    await controller.activate("gh")
+    bridge.stop_raises["srv-1"] = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await controller.reload_from_disk(lambda: {})
+    assert bridge.stopped == ["srv-1", "srv-2"]
+    assert catalog.skills == {}
+
+
+async def test_activate_rollback_cancellation_still_stops_remaining_servers() -> None:
+    skill = _make_skill(
+        "gh",
+        mcp_servers=[
+            MCPServerDef(command="a"),
+            MCPServerDef(command="b"),
+            MCPServerDef(command="bad"),
+        ],
+    )
+    controller, bridge, catalog = _controller({"gh": skill})
+    bridge.start_raises["bad"] = RuntimeError("start boom")
+    bridge.stop_raises["srv-1"] = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await controller.activate("gh")
+    assert bridge.stopped == ["srv-1", "srv-2"]
+    assert catalog.skills["gh"].active is False
+
+
+async def test_cancelled_deactivate_still_persists_and_notifies(
+    tmp_path: Path,
+) -> None:
+    skill = _make_skill("gh", mcp_servers=[MCPServerDef(command="a")])
+    controller, bridge, _ = _controller({"gh": skill}, tmp_path=tmp_path)
+    await controller.activate("gh")
+    store = controller._store
+    assert store is not None
+    await store.drain_pending()
+    assert store.load() == ["gh"]
+    calls: list[str] = []
+    controller.subscribe(lambda: calls.append("tick"))
+    bridge.stop_raises["srv-1"] = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await controller.deactivate("gh")
+    await store.drain_pending()
+    assert store.load() == []
+    assert calls == ["tick"]
+
+
+async def test_cancelled_reload_still_persists_and_notifies(tmp_path: Path) -> None:
+    skill = _make_skill("gh", mcp_servers=[MCPServerDef(command="a")])
+    controller, bridge, _ = _controller({"gh": skill}, tmp_path=tmp_path)
+    await controller.activate("gh")
+    store = controller._store
+    assert store is not None
+    await store.drain_pending()
+    assert store.load() == ["gh"]
+    calls: list[str] = []
+    controller.subscribe(lambda: calls.append("tick"))
+    bridge.stop_raises["srv-1"] = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await controller.reload_from_disk(lambda: {})
+    await store.drain_pending()
+    assert store.load() == []
+    assert calls == ["tick"]
+
+
 def test_reload_result_rejects_mismatched_warnings_and_failures() -> None:
     """ReloadResult enforces the pairing invariant between ``warnings``
     and ``deactivation_failures`` at construction. A runtime assertion
