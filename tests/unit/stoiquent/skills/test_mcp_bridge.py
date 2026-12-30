@@ -118,13 +118,11 @@ async def test_bridge_call_tool_evicts_dead_server(monkeypatch) -> None:
 
     monkeypatch.setattr(bridge._servers[sid].session, "call_tool", _broken_call_tool)
 
-    exit_stack = bridge._servers[sid].exit_stack
-    try:
-        result = await bridge.call_tool(sid, "echo", {"message": "hi"})
-        assert "no longer available" in result
-        assert sid not in bridge.server_ids, "dead server must be evicted from registry"
-    finally:
-        await exit_stack.aclose()
+    owner = bridge._servers[sid].owner
+    result = await bridge.call_tool(sid, "echo", {"message": "hi"})
+    assert "no longer available" in result
+    assert sid not in bridge.server_ids, "dead server must be evicted from registry"
+    await asyncio.wait_for(owner, timeout=10)
 
 
 @pytest.mark.asyncio
@@ -223,8 +221,8 @@ async def test_bridge_start_server_failure() -> None:
         command="/nonexistent/binary",
         args=[],
     )
-    with pytest.raises(Exception):
-        await bridge.start_server(server_def)
+    with pytest.raises(FileNotFoundError):
+        await asyncio.wait_for(bridge.start_server(server_def), timeout=10)
     assert bridge.server_ids == []
 
 
@@ -305,20 +303,31 @@ def test_direct_children_parses_pgrep_output(monkeypatch) -> None:
     assert bridge_mod._direct_children() == {123, 456}
 
 
+def _session_raising_on_exit(error: BaseException) -> type:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    class _Session(bridge_mod.ClientSession):
+        async def __aexit__(self, *exc_info):
+            await super().__aexit__(*exc_info)
+            raise error
+
+    return _Session
+
+
 @pytest.mark.asyncio
-async def test_stop_server_logs_aclose_exception_at_error(monkeypatch, caplog) -> None:
+async def test_stop_server_logs_session_exit_failure_at_error(monkeypatch, caplog) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    monkeypatch.setattr(
+        bridge_mod,
+        "ClientSession",
+        _session_raising_on_exit(RuntimeError("simulated session exit failure")),
+    )
     bridge = MCPBridge()
     sid = await bridge.start_server(
         MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
     )
 
-    async def _raising_aclose() -> None:
-        raise RuntimeError("simulated aclose failure")
-
-    real_aclose = bridge._servers[sid].exit_stack.aclose
-    monkeypatch.setattr(bridge._servers[sid].exit_stack, "aclose", _raising_aclose)
-
-    import stoiquent.skills.mcp_bridge as bridge_mod
     reap_calls: list[int] = []
     real_reap = bridge_mod._reap_pgroup
 
@@ -330,42 +339,33 @@ async def test_stop_server_logs_aclose_exception_at_error(monkeypatch, caplog) -
 
     with caplog.at_level("ERROR", logger="stoiquent.skills.mcp_bridge"):
         await bridge.stop_server(sid)
-    # R2's narrowed exception split must surface real teardown failures at
-    # ERROR with traceback, not bury them at DEBUG.
     assert any(
         "cleanup failed" in r.message and r.levelname == "ERROR"
         for r in caplog.records
     ), f"expected ERROR log; got {[(r.levelname, r.message) for r in caplog.records]}"
-    # The finally-block reap MUST still run after aclose explodes —
-    # otherwise the subprocess-leak guarantee silently degrades in the
-    # exact failure mode R2's exception split was designed to survive.
-    assert reap_calls, "reap loop did not run after aclose raised"
+    assert reap_calls, "reap loop did not run after the session exit raised"
     assert bridge.server_ids == []
-    await real_aclose()
 
 
 @pytest.mark.asyncio
-async def test_stop_server_logs_aclose_cancelled_at_debug(monkeypatch, caplog) -> None:
+async def test_stop_server_logs_session_exit_cancelled_at_debug(monkeypatch, caplog) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    monkeypatch.setattr(
+        bridge_mod, "ClientSession", _session_raising_on_exit(asyncio.CancelledError())
+    )
     bridge = MCPBridge()
     sid = await bridge.start_server(
         MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
     )
-
-    async def _cancelled_aclose() -> None:
-        raise asyncio.CancelledError()
-
-    real_aclose = bridge._servers[sid].exit_stack.aclose
-    monkeypatch.setattr(bridge._servers[sid].exit_stack, "aclose", _cancelled_aclose)
     with caplog.at_level("DEBUG", logger="stoiquent.skills.mcp_bridge"):
         await bridge.stop_server(sid)
     assert any(
-        "cleanup cancelled" in r.message and r.levelname == "DEBUG"
+        "owner task ended by cancellation" in r.message and r.levelname == "DEBUG"
         for r in caplog.records
     )
-    # No ERROR log: CancelledError is the expected, benign teardown signal.
     assert not any(r.levelname == "ERROR" for r in caplog.records)
     assert bridge.server_ids == []
-    await real_aclose()
 
 
 @pytest.mark.asyncio
@@ -442,3 +442,573 @@ async def test_bridge_start_stop_tight_loop_no_subprocess_or_fd_leak() -> None:
     assert final_fd_count - initial_fd_count < 10, (
         f"FD leak across 100 cycles: {initial_fd_count} -> {final_fd_count}"
     )
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def _gate_session_initialize(monkeypatch) -> tuple[asyncio.Event, asyncio.Event]:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    class _GatedSession(bridge_mod.ClientSession):
+        async def initialize(self):
+            entered.set()
+            await gate.wait()
+            return await super().initialize()
+
+    monkeypatch.setattr(bridge_mod, "ClientSession", _GatedSession)
+    return entered, gate
+
+
+def _bridge_errors(caplog) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "ERROR" and r.name == "stoiquent.skills.mcp_bridge"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stop_server_from_another_task_closes_cleanly(caplog) -> None:
+    bridge = MCPBridge()
+    sid = await asyncio.create_task(
+        bridge.start_server(MCPServerDef(command=sys.executable, args=[ECHO_SERVER]))
+    )
+    server_pids = bridge._servers[sid].pids
+    assert server_pids
+    with caplog.at_level("DEBUG", logger="stoiquent.skills.mcp_bridge"):
+        await asyncio.create_task(bridge.stop_server(sid))
+    assert bridge.server_ids == []
+    assert _bridge_errors(caplog) == []
+    assert not any(_pid_alive(pid) for pid in server_pids)
+
+
+@pytest.mark.asyncio
+async def test_call_tool_from_another_task_evicts_dead_server_cleanly(
+    monkeypatch, caplog
+) -> None:
+    bridge = MCPBridge()
+    sid = await asyncio.create_task(
+        bridge.start_server(MCPServerDef(command=sys.executable, args=[ECHO_SERVER]))
+    )
+
+    async def _broken_call_tool(*_args, **_kwargs):
+        raise BrokenPipeError("simulated dead server")
+
+    monkeypatch.setattr(bridge._servers[sid].session, "call_tool", _broken_call_tool)
+    server_pids = bridge._servers[sid].pids
+    owner = bridge._servers[sid].owner
+    assert server_pids
+    with caplog.at_level("DEBUG", logger="stoiquent.skills.mcp_bridge"):
+        result = await asyncio.create_task(
+            bridge.call_tool(sid, "echo", {"message": "hi"})
+        )
+        await asyncio.wait_for(owner, timeout=10)
+    assert "no longer available" in result
+    assert bridge.server_ids == []
+    assert not any(_pid_alive(pid) for pid in server_pids)
+    assert [m for m in _bridge_errors(caplog) if "appears dead" not in m] == []
+
+
+@pytest.mark.asyncio
+async def test_evicting_one_server_keeps_the_other_usable(monkeypatch) -> None:
+    bridge = MCPBridge()
+    first = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    second = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    try:
+        async def _broken_call_tool(*_args, **_kwargs):
+            raise BrokenPipeError("simulated dead server")
+
+        monkeypatch.setattr(
+            bridge._servers[first].session, "call_tool", _broken_call_tool
+        )
+        assert "no longer available" in await bridge.call_tool(
+            first, "echo", {"message": "a"}
+        )
+        assert await bridge.call_tool(second, "echo", {"message": "still here"}) == (
+            "Echo: still here"
+        )
+    finally:
+        await bridge.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_stop_server_reraises_caller_cancellation_and_still_closes() -> None:
+    bridge = MCPBridge()
+    sid = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    owner = bridge._servers[sid].owner
+    server_pids = bridge._servers[sid].pids
+    assert server_pids
+    stopping = asyncio.create_task(bridge.stop_server(sid))
+    await asyncio.sleep(0)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    await asyncio.wait_for(owner, timeout=10)
+    assert bridge.server_ids == []
+    assert not any(_pid_alive(pid) for pid in server_pids)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_server_leaves_no_owner_or_subprocess(
+    monkeypatch,
+) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    entered, gate = _gate_session_initialize(monkeypatch)
+    children_before = bridge_mod._direct_children()
+    bridge = MCPBridge()
+    starting = asyncio.create_task(
+        bridge.start_server(MCPServerDef(command=sys.executable, args=[ECHO_SERVER]))
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        owners = list(bridge._owners)
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        await asyncio.wait_for(
+            asyncio.gather(*owners, return_exceptions=True), timeout=10
+        )
+        assert bridge._owners == {}
+        assert bridge.server_ids == []
+        assert bridge_mod._direct_children() - children_before == set()
+    finally:
+        gate.set()
+        starting.cancel()
+        await asyncio.gather(starting, return_exceptions=True)
+        await asyncio.wait_for(bridge.stop_all(), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_stop_all_waits_for_evicted_server_owner(monkeypatch) -> None:
+    bridge = MCPBridge()
+    sid = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    server_pids = bridge._servers[sid].pids
+    assert server_pids
+
+    async def _broken_call_tool(*_args, **_kwargs):
+        raise BrokenPipeError("simulated dead server")
+
+    monkeypatch.setattr(bridge._servers[sid].session, "call_tool", _broken_call_tool)
+    await bridge.call_tool(sid, "echo", {"message": "hi"})
+    await asyncio.wait_for(bridge.stop_all(), timeout=10)
+    assert bridge._owners == {}
+    assert not any(_pid_alive(pid) for pid in server_pids)
+
+
+@pytest.mark.asyncio
+async def test_evicting_dead_server_spares_child_started_during_startup(
+    monkeypatch,
+) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    sandbox_jobs: list[asyncio.subprocess.Process] = []
+
+    class _SessionWithConcurrentSandboxJob(bridge_mod.ClientSession):
+        async def initialize(self):
+            sandbox_jobs.append(await asyncio.create_subprocess_exec("sleep", "60"))
+            return await super().initialize()
+
+    monkeypatch.setattr(bridge_mod, "ClientSession", _SessionWithConcurrentSandboxJob)
+    bridge = MCPBridge()
+    try:
+        sid = await asyncio.wait_for(
+            bridge.start_server(
+                MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+            ),
+            timeout=10,
+        )
+        server_pids = bridge._servers[sid].pids
+        assert server_pids
+
+        async def _broken_call_tool(*_args, **_kwargs):
+            raise BrokenPipeError("simulated dead server")
+
+        monkeypatch.setattr(
+            bridge._servers[sid].session, "call_tool", _broken_call_tool
+        )
+        await bridge.call_tool(sid, "echo", {"message": "hi"})
+        await asyncio.wait_for(bridge.stop_all(), timeout=15)
+        assert not any(_pid_alive(pid) for pid in server_pids)
+        assert [job.returncode for job in sandbox_jobs] == [None]
+        assert _pid_alive(sandbox_jobs[0].pid)
+    finally:
+        await asyncio.wait_for(bridge.stop_all(), timeout=15)
+        for job in sandbox_jobs:
+            if job.returncode is None:
+                job.kill()
+            await job.wait()
+
+
+@pytest.mark.asyncio
+async def test_start_server_raises_when_pid_scan_fails(monkeypatch) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    def _denied() -> set[int]:
+        raise PermissionError("simulated pgrep denial")
+
+    monkeypatch.setattr(bridge_mod, "_direct_children", _denied)
+    bridge = MCPBridge()
+    with pytest.raises(PermissionError):
+        await asyncio.wait_for(
+            bridge.start_server(
+                MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+            ),
+            timeout=10,
+        )
+    assert bridge.server_ids == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_evicts_server_whose_process_died() -> None:
+    bridge = MCPBridge()
+    sid = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    owner = bridge._servers[sid].owner
+    server_pids = bridge._servers[sid].pids
+    for pid in server_pids:
+        os.kill(pid, 9)
+    result = await asyncio.wait_for(
+        bridge.call_tool(sid, "echo", {"message": "hi"}), timeout=10
+    )
+    assert "no longer available" in result
+    assert bridge.server_ids == []
+    await asyncio.wait_for(owner, timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_call_tool_keeps_server_on_non_connection_mcp_error(monkeypatch) -> None:
+    from mcp.shared.exceptions import McpError
+    from mcp.types import INTERNAL_ERROR, ErrorData
+
+    bridge = MCPBridge()
+    sid = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    try:
+        async def _tool_error(*_args, **_kwargs):
+            raise McpError(ErrorData(code=INTERNAL_ERROR, message="tool blew up"))
+
+        monkeypatch.setattr(bridge._servers[sid].session, "call_tool", _tool_error)
+        result = await bridge.call_tool(sid, "echo", {"message": "hi"})
+        assert "failed" in result
+        assert bridge.server_ids == [sid]
+    finally:
+        await bridge.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_start_server_fails_cleanly_when_second_pid_scan_fails(monkeypatch) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    real_scan = bridge_mod._direct_children
+    children_before = real_scan()
+    scans: list[int] = []
+
+    def _fail_second_scan() -> set[int]:
+        scans.append(1)
+        if len(scans) == 2:
+            raise PermissionError("simulated pgrep denial after spawn")
+        return real_scan()
+
+    monkeypatch.setattr(bridge_mod, "_direct_children", _fail_second_scan)
+    bridge = MCPBridge()
+    with pytest.raises(Exception) as raised:
+        await asyncio.wait_for(
+            bridge.start_server(
+                MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+            ),
+            timeout=10,
+        )
+    assert isinstance(raised.value, PermissionError)
+    await asyncio.wait_for(
+        asyncio.gather(*bridge._owners, return_exceptions=True), timeout=10
+    )
+    assert bridge.server_ids == []
+    assert real_scan() - children_before == set()
+
+
+@pytest.mark.asyncio
+async def test_stop_all_cancels_a_server_stuck_starting(monkeypatch) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    entered, gate = _gate_session_initialize(monkeypatch)
+    children_before = bridge_mod._direct_children()
+    bridge = MCPBridge()
+    starting = asyncio.create_task(
+        bridge.start_server(MCPServerDef(command=sys.executable, args=[ECHO_SERVER]))
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        await asyncio.wait_for(bridge.stop_all(), timeout=10)
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(starting, timeout=10)
+        assert bridge._owners == {}
+        assert bridge.server_ids == []
+    finally:
+        gate.set()
+        starting.cancel()
+        await asyncio.gather(starting, return_exceptions=True)
+        await asyncio.wait_for(bridge.stop_all(), timeout=10)
+    assert bridge_mod._direct_children() - children_before == set()
+
+
+@pytest.mark.asyncio
+async def test_start_server_reports_plain_error_for_server_that_exits() -> None:
+    from mcp.shared.exceptions import McpError
+
+    bridge = MCPBridge()
+    with pytest.raises(McpError):
+        await asyncio.wait_for(
+            bridge.start_server(
+                MCPServerDef(command=sys.executable, args=["-c", "import sys; sys.exit(0)"])
+            ),
+            timeout=10,
+        )
+    assert bridge.server_ids == []
+
+
+@pytest.mark.asyncio
+async def test_stop_all_before_owner_runs_does_not_strand_start_server() -> None:
+    bridge = MCPBridge()
+    starting = asyncio.create_task(
+        bridge.start_server(MCPServerDef(command=sys.executable, args=[ECHO_SERVER]))
+    )
+    await asyncio.sleep(0)
+    await asyncio.wait_for(bridge.stop_all(), timeout=10)
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(starting, timeout=10)
+    assert bridge._owners == {}
+    assert bridge.server_ids == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_keeps_server_on_application_error_with_code_32000(
+    monkeypatch,
+) -> None:
+    from mcp.shared.exceptions import McpError
+    from mcp.types import CONNECTION_CLOSED, ErrorData
+
+    bridge = MCPBridge()
+    sid = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    try:
+        async def _server_error(*_args, **_kwargs):
+            raise McpError(ErrorData(code=CONNECTION_CLOSED, message="quota exceeded"))
+
+        monkeypatch.setattr(bridge._servers[sid].session, "call_tool", _server_error)
+        result = await bridge.call_tool(sid, "echo", {"message": "hi"})
+        assert "failed" in result
+        assert bridge.server_ids == [sid]
+    finally:
+        await asyncio.wait_for(bridge.stop_all(), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_all_still_closes_every_server() -> None:
+    bridge = MCPBridge()
+    first = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    second = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    server_pids = bridge._servers[first].pids | bridge._servers[second].pids
+    owners = list(bridge._owners)
+    assert len(server_pids) >= 2
+    stopping = asyncio.create_task(bridge.stop_all())
+    await asyncio.sleep(0)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    await asyncio.wait(owners, timeout=10)
+    still_alive = [pid for pid in server_pids if _pid_alive(pid)]
+    await asyncio.wait_for(bridge.stop_all(), timeout=10)
+    assert still_alive == []
+    assert bridge.server_ids == []
+
+
+REJECTS_INITIALIZE_AND_IGNORES_EOF = """
+import json, sys, time
+request = json.loads(sys.stdin.readline())
+print(json.dumps({
+    "jsonrpc": "2.0",
+    "id": request["id"],
+    "error": {"code": -32603, "message": "bad init"},
+}), flush=True)
+time.sleep(30)
+"""
+
+
+async def _start_until_failed_startup_is_closing(
+    monkeypatch, bridge: MCPBridge
+) -> asyncio.Task[str]:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    closing = asyncio.Event()
+
+    class _Session(bridge_mod.ClientSession):
+        async def __aexit__(self, *exc_info):
+            try:
+                return await super().__aexit__(*exc_info)
+            finally:
+                closing.set()
+
+    monkeypatch.setattr(bridge_mod, "ClientSession", _Session)
+    starting = asyncio.create_task(
+        bridge.start_server(
+            MCPServerDef(
+                command=sys.executable, args=["-c", REJECTS_INITIALIZE_AND_IGNORES_EOF]
+            )
+        )
+    )
+    await asyncio.wait_for(closing.wait(), timeout=10)
+    await asyncio.sleep(0.1)
+    return starting
+
+
+@pytest.mark.asyncio
+async def test_stop_all_during_failed_startup_teardown_keeps_the_real_error(
+    monkeypatch,
+) -> None:
+    from mcp.shared.exceptions import McpError
+
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    children_before = bridge_mod._direct_children()
+    bridge = MCPBridge()
+    starting = await _start_until_failed_startup_is_closing(monkeypatch, bridge)
+    await asyncio.wait_for(bridge.stop_all(), timeout=10)
+    with pytest.raises(McpError, match="bad init"):
+        await asyncio.wait_for(starting, timeout=10)
+    assert bridge._owners == {}
+    assert bridge_mod._direct_children() - children_before == set()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_during_failed_startup_teardown_kills_the_subprocess(
+    monkeypatch,
+) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    children_before = bridge_mod._direct_children()
+    bridge = MCPBridge()
+    starting = await _start_until_failed_startup_is_closing(monkeypatch, bridge)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    await asyncio.wait_for(bridge.stop_all(), timeout=10)
+    assert bridge._owners == {}
+    assert bridge_mod._direct_children() - children_before == set()
+
+
+@pytest.mark.asyncio
+async def test_dead_server_log_names_the_exception_type(monkeypatch, caplog) -> None:
+    import anyio
+
+    bridge = MCPBridge()
+    sid = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+
+    async def _closed(*_args, **_kwargs):
+        raise anyio.ClosedResourceError
+
+    monkeypatch.setattr(bridge._servers[sid].session, "call_tool", _closed)
+    with caplog.at_level("ERROR", logger="stoiquent.skills.mcp_bridge"):
+        await bridge.call_tool(sid, "echo", {"message": "hi"})
+    await asyncio.wait_for(bridge.stop_all(), timeout=10)
+    assert any("ClosedResourceError" in message for message in _bridge_errors(caplog))
+
+
+@pytest.mark.asyncio
+async def test_start_server_cancelled_as_startup_succeeds_closes_the_server() -> None:
+    bridge = MCPBridge()
+    starting = asyncio.create_task(
+        bridge.start_server(MCPServerDef(command=sys.executable, args=[ECHO_SERVER]))
+    )
+    async with asyncio.timeout(10):
+        while not bridge._servers:
+            await asyncio.sleep(0)
+    server_pids = next(iter(bridge._servers.values())).pids
+    owners = list(bridge._owners)
+    assert server_pids
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    _, still_running = await asyncio.wait(owners, timeout=10)
+    still_alive = [pid for pid in server_pids if _pid_alive(pid)]
+    await asyncio.wait_for(bridge.stop_all(), timeout=10)
+    assert still_running == set()
+    assert still_alive == []
+    assert bridge.server_ids == []
+
+
+@pytest.mark.asyncio
+async def test_transport_failure_while_serving_evicts_and_reaps(
+    monkeypatch, caplog
+) -> None:
+    from contextlib import asynccontextmanager
+
+    import anyio
+
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    real_stdio_client = bridge_mod.stdio_client
+    fail = asyncio.Event()
+
+    async def _fail_when_told() -> None:
+        await fail.wait()
+        raise RuntimeError("simulated transport failure")
+
+    @asynccontextmanager
+    async def _failing_stdio_client(params):
+        async with real_stdio_client(params) as streams, anyio.create_task_group() as tg:
+            tg.start_soon(_fail_when_told)
+            yield streams
+
+    monkeypatch.setattr(bridge_mod, "stdio_client", _failing_stdio_client)
+    bridge = MCPBridge()
+    sid = await bridge.start_server(
+        MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+    )
+    owner = bridge._servers[sid].owner
+    server_pids = bridge._servers[sid].pids
+    assert server_pids
+    with caplog.at_level("ERROR", logger="stoiquent.skills.mcp_bridge"):
+        fail.set()
+        await asyncio.wait_for(owner, timeout=10)
+    assert any("connection lost" in message for message in _bridge_errors(caplog))
+    assert bridge.server_ids == []
+    assert not any(_pid_alive(pid) for pid in server_pids)
+
+
+def test_connection_is_dead_for_every_closed_transport_error() -> None:
+    import anyio
+
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    assert bridge_mod._connection_is_dead(BrokenPipeError())
+    assert bridge_mod._connection_is_dead(EOFError())
+    assert bridge_mod._connection_is_dead(anyio.ClosedResourceError())
+    assert bridge_mod._connection_is_dead(anyio.BrokenResourceError())
+    assert not bridge_mod._connection_is_dead(RuntimeError("tool blew up"))
