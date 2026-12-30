@@ -56,6 +56,17 @@ def _direct_children() -> set[int]:
     return {int(p) for p in result.stdout.split() if p.strip()}
 
 
+def _leads_process_group(pid: int) -> bool:
+    """Tell an MCP server from the app's other children, such as sandbox jobs.
+
+    stdio_client starts each server with start_new_session=True; the sandbox
+    backends leave their children in the app's own process group."""
+    try:
+        return os.getpgid(pid) == pid
+    except ProcessLookupError:
+        return False
+
+
 async def _reap_pgroup(pid: int, timeout: float = _REAP_TIMEOUT_SECONDS) -> bool:
     """Belt-and-suspenders reap after stdio_client teardown.
 
@@ -175,7 +186,11 @@ class MCPBridge:
                     tools = [
                         _mcp_tool_to_openai(tool, server_id) for tool in response.tools
                     ]
-                    pids = frozenset(_direct_children() - children_before)
+                    pids = frozenset(
+                        pid
+                        for pid in _direct_children() - children_before
+                        if _leads_process_group(pid)
+                    )
                     self._servers[server_id] = _ServerConnection(
                         server_id=server_id,
                         session=session,

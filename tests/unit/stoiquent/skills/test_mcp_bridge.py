@@ -614,6 +614,50 @@ async def test_stop_all_waits_for_evicted_server_owner(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_evicting_dead_server_spares_child_started_during_startup(
+    monkeypatch,
+) -> None:
+    import stoiquent.skills.mcp_bridge as bridge_mod
+
+    sandbox_jobs: list[asyncio.subprocess.Process] = []
+
+    class _SessionWithConcurrentSandboxJob(bridge_mod.ClientSession):
+        async def initialize(self):
+            sandbox_jobs.append(await asyncio.create_subprocess_exec("sleep", "60"))
+            return await super().initialize()
+
+    monkeypatch.setattr(bridge_mod, "ClientSession", _SessionWithConcurrentSandboxJob)
+    bridge = MCPBridge()
+    try:
+        sid = await asyncio.wait_for(
+            bridge.start_server(
+                MCPServerDef(command=sys.executable, args=[ECHO_SERVER])
+            ),
+            timeout=10,
+        )
+        server_pids = bridge._servers[sid].pids
+        assert server_pids
+
+        async def _broken_call_tool(*_args, **_kwargs):
+            raise BrokenPipeError("simulated dead server")
+
+        monkeypatch.setattr(
+            bridge._servers[sid].session, "call_tool", _broken_call_tool
+        )
+        await bridge.call_tool(sid, "echo", {"message": "hi"})
+        await asyncio.wait_for(bridge.stop_all(), timeout=15)
+        assert not any(_pid_alive(pid) for pid in server_pids)
+        assert [job.returncode for job in sandbox_jobs] == [None]
+        assert _pid_alive(sandbox_jobs[0].pid)
+    finally:
+        await asyncio.wait_for(bridge.stop_all(), timeout=15)
+        for job in sandbox_jobs:
+            if job.returncode is None:
+                job.kill()
+            await job.wait()
+
+
+@pytest.mark.asyncio
 async def test_start_server_raises_when_pid_scan_fails(monkeypatch) -> None:
     import stoiquent.skills.mcp_bridge as bridge_mod
 
